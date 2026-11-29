@@ -98,20 +98,21 @@ def ejecutar_pipeline_datos():
     """).df().iloc[0]
 
     # 3. Limpieza en DuckDB: Imputación por Mediana + Winsorización (Unidad 3)
+# 3. Limpieza en DuckDB: Imputación por Mediana + Winsorización (Unidad 3)
     con.execute("""
+        CREATE TABLE censo_albinismo_limpio AS
         WITH metricas AS (
             SELECT
                 MEDIAN(horas_exposicion_solar_sem) AS med_exp,
                 quantile_cont(horas_exposicion_solar_sem, 0.25) AS q1,
-                quantile_cont(horas_exposicion_solar_sem, 0.75) AS q3,
-                (quantile_cont(horas_exposicion_solar_sem, 0.75) - quantile_cont(horas_exposicion_solar_sem, 0.25)) AS iqr
+                quantile_cont(horas_exposicion_solar_sem, 0.75) AS q3
             FROM censo_albinismo_raw
         ),
         limites AS (
             SELECT
                 med_exp,
-                (q1 - 1.5 * iqr) AS li,
-                (q3 + 1.5 * iqr) AS ls
+                (q1 - 1.5 * (q3 - q1)) AS li,
+                (q3 + 1.5 * (q3 - q1)) AS ls
             FROM metricas
         ),
         imputado AS (
@@ -126,7 +127,6 @@ def ejecutar_pipeline_datos():
                 l.ls
             FROM censo_albinismo_raw r, limites l
         )
-        CREATE TABLE censo_albinismo_limpio AS
         SELECT
             id_paciente,
             region,
