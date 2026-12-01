@@ -22,19 +22,21 @@ st.set_page_config(
 plt.style.use('seaborn-v0_8-whitegrid')
 
 # ==============================================================================
-# UNIDAD 1 & UNIDAD 3: INGESTA DETERMINISTA EN DUCKDB Y PIPELINE DE LIMPIEZA
+# UNIDAD 1 & UNIDAD 3: INGESTA, PRIVACY BY DESIGN Y PIPELINE DE LIMPIEZA
 # ==============================================================================
 @st.cache_data
 def ejecutar_pipeline_datos():
     con = duckdb.connect(database=':memory:')
     con.execute("SELECT setseed(0.42);")
 
-    # 1. Generación de dataset crudo con imperfecciones (NULLs y Outliers) - N=200
+    # 1. Generación de dataset crudo con PII simulada + imperfecciones (N=200)
     con.execute("""
         CREATE TABLE censo_albinismo_raw AS
         -- Grupo 1: Zona Sur/Costera (Alta radiación UV, baja atención) - 70 registros
         SELECT
-            'MX-ALB-' || LPAD(CAST(i AS VARCHAR), 4, '0') AS id_paciente,
+            'MX-ALB-' || LPAD(CAST(i AS VARCHAR), 4, '0') AS id_interno,
+            'CURP900101HMCSRR' || LPAD(CAST(i % 99 AS VARCHAR), 2, '0') AS curp_paciente,
+            '55-' || LPAD(CAST(1000 + i AS VARCHAR), 4, '0') || '-' || LPAD(CAST(2000 + i AS VARCHAR), 4, '0') AS telefono_contacto,
             'Sur-Sureste' AS region,
             CASE WHEN random() < 0.08 THEN NULL
                  WHEN random() < 0.04 THEN 68.5 -- Outlier de captura
@@ -43,8 +45,8 @@ def ejecutar_pipeline_datos():
             ROUND(0.0 + (random() * 2.0), 1) AS consultas_medicas_anuales,
             CASE WHEN i % 2 = 0 THEN 'Programa_Integral_B' ELSE 'Atencion_Tradicional_A' END AS programa_apoyo,
             CASE WHEN i % 2 = 0
-                 THEN ROUND(38.0 + (random() * 18.0), 1) -- Menor índice de daño dermatológico
-                 ELSE ROUND(62.0 + (random() * 22.0), 1) -- Mayor índice de daño dermatológico
+                 THEN ROUND(38.0 + (random() * 18.0), 1)
+                 ELSE ROUND(62.0 + (random() * 22.0), 1)
             END AS indice_riesgo_dermatologico
         FROM range(1, 71) t(i)
 
@@ -52,7 +54,9 @@ def ejecutar_pipeline_datos():
 
         -- Grupo 2: Zona Centro/Metropolitana (Precaución alta, seguimiento constante) - 65 registros
         SELECT
-            'MX-ALB-' || LPAD(CAST(i AS VARCHAR), 4, '0') AS id_paciente,
+            'MX-ALB-' || LPAD(CAST(i AS VARCHAR), 4, '0') AS id_interno,
+            'CURP880512MDFRRL' || LPAD(CAST(i % 99 AS VARCHAR), 2, '0') AS curp_paciente,
+            '55-' || LPAD(CAST(3000 + i AS VARCHAR), 4, '0') || '-' || LPAD(CAST(4000 + i AS VARCHAR), 4, '0') AS telefono_contacto,
             'Centro' AS region,
             CASE WHEN random() < 0.06 THEN NULL
                  ELSE ROUND(2.0 + (random() * 5.5), 1)
@@ -69,7 +73,9 @@ def ejecutar_pipeline_datos():
 
         -- Grupo 3: Zona Norte/Bajío (Exposición moderada, atención esporádica) - 65 registros
         SELECT
-            'MX-ALB-' || LPAD(CAST(i AS VARCHAR), 4, '0') AS id_paciente,
+            'MX-ALB-' || LPAD(CAST(i AS VARCHAR), 4, '0') AS id_interno,
+            'CURP951120HNLGTR' || LPAD(CAST(i % 99 AS VARCHAR), 2, '0') AS curp_paciente,
+            '81-' || LPAD(CAST(5000 + i AS VARCHAR), 4, '0') || '-' || LPAD(CAST(6000 + i AS VARCHAR), 4, '0') AS telefono_contacto,
             'Norte-Bajio' AS region,
             ROUND(8.5 + (random() * 6.5), 1) AS horas_exposicion_solar_sem,
             ROUND(2.5 + (random() * 2.5), 1) AS consultas_medicas_anuales,
@@ -81,7 +87,22 @@ def ejecutar_pipeline_datos():
         FROM range(136, 201) t(i);
     """)
 
-    df_raw = con.execute("SELECT * FROM censo_albinismo_raw").df()
+    # 1.5 Estrategia Privacy by Design: Enmascaramiento RE2 + Seudonimización Hash (Unidad 1)
+    con.execute("""
+        CREATE VIEW v_censo_albinismo_seguro AS
+        SELECT
+            'PAC-' || UPPER(SUBSTR(MD5(id_interno), 1, 8)) AS id_paciente,
+            regexp_replace(curp_paciente, '^(.{4}).*(.{2})$', '\\1**********\\2') AS curp_enmascarada,
+            regexp_replace(telefono_contacto, '.*(.{4})$', '***-***-\\1') AS telefono_protegido,
+            region,
+            horas_exposicion_solar_sem,
+            consultas_medicas_anuales,
+            programa_apoyo,
+            indice_riesgo_dermatologico
+        FROM censo_albinismo_raw;
+    """)
+
+    df_raw_pii = con.execute("SELECT * FROM censo_albinismo_raw").df()
 
     # 2. Estadísticas descriptivas y detección de anomalías (Unidad 2)
     stats_u2 = con.execute("""
@@ -94,11 +115,10 @@ def ejecutar_pipeline_datos():
             ROUND(quantile_cont(horas_exposicion_solar_sem, 0.25), 2) AS Q1,
             ROUND(quantile_cont(horas_exposicion_solar_sem, 0.75), 2) AS Q3,
             ROUND(quantile_cont(horas_exposicion_solar_sem, 0.75) - quantile_cont(horas_exposicion_solar_sem, 0.25), 2) AS IQR
-        FROM censo_albinismo_raw;
+        FROM v_censo_albinismo_seguro;
     """).df().iloc[0]
 
     # 3. Limpieza en DuckDB: Imputación por Mediana + Winsorización (Unidad 3)
-# 3. Limpieza en DuckDB: Imputación por Mediana + Winsorización (Unidad 3)
     con.execute("""
         CREATE TABLE censo_albinismo_limpio AS
         WITH metricas AS (
@@ -106,7 +126,7 @@ def ejecutar_pipeline_datos():
                 MEDIAN(horas_exposicion_solar_sem) AS med_exp,
                 quantile_cont(horas_exposicion_solar_sem, 0.25) AS q1,
                 quantile_cont(horas_exposicion_solar_sem, 0.75) AS q3
-            FROM censo_albinismo_raw
+            FROM v_censo_albinismo_seguro
         ),
         limites AS (
             SELECT
@@ -118,6 +138,8 @@ def ejecutar_pipeline_datos():
         imputado AS (
             SELECT
                 r.id_paciente,
+                r.curp_enmascarada,
+                r.telefono_protegido,
                 r.region,
                 COALESCE(r.horas_exposicion_solar_sem, l.med_exp) AS exp_imp,
                 r.consultas_medicas_anuales,
@@ -125,10 +147,12 @@ def ejecutar_pipeline_datos():
                 r.indice_riesgo_dermatologico,
                 l.li,
                 l.ls
-            FROM censo_albinismo_raw r, limites l
+            FROM v_censo_albinismo_seguro r, limites l
         )
         SELECT
             id_paciente,
+            curp_enmascarada,
+            telefono_protegido,
             region,
             CASE WHEN region = 'Sur-Sureste' THEN 1 ELSE 0 END AS reg_sur,
             CASE WHEN region = 'Centro' THEN 1 ELSE 0 END AS reg_centro,
@@ -145,9 +169,9 @@ def ejecutar_pipeline_datos():
     """)
 
     df_clean = con.execute("SELECT * FROM censo_albinismo_limpio").df()
-    return df_raw, df_clean, stats_u2
+    return df_raw_pii, df_clean, stats_u2
 
-df_raw, df_clean, stats_u2 = ejecutar_pipeline_datos()
+df_raw_pii, df_clean, stats_u2 = ejecutar_pipeline_datos()
 
 # ==============================================================================
 # UNIDAD 5: MODELADO NO SUPERVISADO (K-MEANS + COEFICIENTE DE SILUETA)
@@ -236,7 +260,7 @@ st.sidebar.info(
 # ==============================================================================
 st.title("🧬 Observatorio Epidemiológico del Albinismo en México")
 st.markdown(
-    "**Pipeline Integral de Ciencia de Datos (Unidades 1 a 6):** Ingesta en DuckDB, "
+    "**Pipeline Integral de Ciencia de Datos (Unidades 1 a 6):** Ingesta & Privacidad en DuckDB, "
     "Estadística Descriptiva, Limpieza de Datos, Inferencia Clínica y Segmentación K-Means."
 )
 
@@ -257,7 +281,7 @@ else:
     t_stat, p_val, reduccion_riesgo, ic_low, ic_high = 0.0, 1.0, 0.0, 0.0, 0.0
 
 col1, col2, col3, col4 = st.columns(4)
-col1.metric("Pacientes Analizados", f"{len(df_filtrado)} / {len(df_clean)}", "Registros limpios")
+col1.metric("Pacientes Analizados", f"{len(df_filtrado)} / {len(df_clean)}", "PII Anonimizada")
 col2.metric("Exposición Solar Media", f"{df_filtrado['horas_exposicion_limpia'].mean():.1f} hrs/sem", f"Mediana: {df_filtrado['horas_exposicion_limpia'].median():.1f} hrs")
 col3.metric("Calidad Clúster (Silueta)", f"{best_sil:.4f}", f"Óptimo k = {best_k} grupos")
 col4.metric("Reducción Riesgo (U4)", f"-{reduccion_riesgo:.1f} pts", f"p-valor: {p_val:.2e}")
@@ -271,7 +295,7 @@ tab1, tab2, tab3, tab4 = st.tabs([
     "📊 1. Dashboard Ejecutivo & K-Means (U5–U6)",
     "🧪 2. Inferencia Clínica t-Student (U4)",
     "🧹 3. Estadística Descriptiva y Limpieza (U2–U3)",
-    "🗄️ 4. Contexto, DuckDB y Datos Crudos (U1)"
+    "🔒 4. Contexto, Privacidad y DuckDB (U1)"
 ])
 
 paleta_perfiles = {
@@ -382,7 +406,7 @@ with tab3:
     m4.metric("Límite Superior Tukey", f"{stats_u2['Q3'] + 1.5*stats_u2['IQR']:.2f} hrs", "Winsorización aplicada")
 
     fig4, (ax_raw, ax_clean) = plt.subplots(1, 2, figsize=(12, 4))
-    sns.boxplot(x=df_raw['horas_exposicion_solar_sem'].dropna(), color='#ffa726', ax=ax_raw)
+    sns.boxplot(x=df_raw_pii['horas_exposicion_solar_sem'].dropna(), color='#ffa726', ax=ax_raw)
     ax_raw.set_title("Antes (U2): Datos Crudos con Outliers", fontweight='bold')
     ax_raw.set_xlabel("Exposición Solar Semanal (Horas)")
 
@@ -392,11 +416,24 @@ with tab3:
     plt.tight_layout()
     st.pyplot(fig4)
 
-# --- TAB 4: SITUACIÓN, DUCKDB Y DATASET (UNIDAD 1) ---
+# --- TAB 4: SITUACIÓN, PRIVACIDAD Y DUCKDB (UNIDAD 1) ---
 with tab4:
-    st.subheader("Planteamiento Epidemiológico e Ingesta Relacional en DuckDB (Unidad 1)")
+    st.subheader("Contexto Epidemiológico y Estrategia Privacy by Design (Unidad 1)")
     st.markdown("""
-    * **Contexto en México:** Los censos poblacionales tradicionales del INEGI no desglosan de forma aislada a la población con albinismo, integrándola dentro de discapacidad visual general. Estudios epidemiológicos estiman una prevalencia de **1 caso por cada 17,000 a 20,000 habitantes**, con mayor vulnerabilidad en entidades de alta radiación ultravioleta (Sur-Sureste) y zonas rurales.
-    * **Arquitectura de Datos:** Se utilizó **DuckDB** en memoria con semilla determinista (`setseed(0.42)`) para generar una base relacional reproducible de $N=200$ registros sociosanitarios, integrando codificación *One-Hot* por región y exportación directa a `pandas`.
+    * **Situación en México:** Los censos de población del INEGI no desagregan de manera aislada el albinismo, integrándolo dentro de discapacidad visual general. La prevalencia estimada es de **1 caso por cada 17,000 a 20,000 habitantes**, con mayor vulnerabilidad dermatológica y visual en zonas de alta radiación UV (Sur-Sureste).
+    * **Estrategia de Privacidad de Datos (LFPDPPP / GDPR):** Al tratarse de datos clínicos sensibles, se implementó *Privacy by Design* en la ingesta mediante **DuckDB**:
+      1. **Seudonimización criptográfica:** Transformación del identificador interno mediante hash `MD5` (`PAC-XXXXXXXX`).
+      2. **Enmascaramiento destructivo (RE2):** Uso de expresiones regulares (`regexp_replace`) para ocultar caracteres centrales de la **CURP** (`CURP**********01`) y el **teléfono** (`***-***-2001`) antes de exponer los datos al análisis.
     """)
+
+    st.markdown("#### Auditoría de Anonimización (Muestra de 5 Registros: Crudo vs. Protegido)")
+    col_p1, col_p2 = st.columns(2)
+    with col_p1:
+        st.caption("🔴 Tabla Cruda Interna (Acceso Restringido - PII Expuesta)")
+        st.dataframe(df_raw_pii[['id_interno', 'curp_paciente', 'telefono_contacto', 'region']].head(5), use_container_width=True, hide_index=True)
+    with col_p2:
+        st.caption("🟢 Vista Analítica Segura (Privacy by Design - Enmascarada)")
+        st.dataframe(df_clean[['id_paciente', 'curp_enmascarada', 'telefono_protegido', 'region']].head(5), use_container_width=True, hide_index=True)
+
+    st.markdown("#### Dataset Final Procesado y Anonimizado")
     st.dataframe(df_filtrado, use_container_width=True)
